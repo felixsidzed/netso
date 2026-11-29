@@ -1,6 +1,9 @@
 --!nonstrict
 --!optimize 2
 
+local e = getfenv()
+local getnilinstances = e.getnilinstances
+
 local events, properties, enums, classes = {}, {}, {}, {}
 local stringCache, optimizedStrings, contentPrefixes, sharedStrings = {}, {}, {}, {}
 
@@ -69,6 +72,18 @@ do
 		return bit32.byteswap(x)
 	end
 
+	function Reader:readi16be()
+		local x = buffer.readi16(self.data, self.offset)
+		self.offset += 2
+		return bit32.byteswap(x)
+	end
+
+	function Reader:readi32be()
+		local x = buffer.readi32(self.data, self.offset)
+		self.offset += 4
+		return bit32.byteswap(x)
+	end
+
 	function Reader:readf32be()
 		local x = buffer.readf32(self.data, self.offset)
 		self.offset += 4
@@ -114,6 +129,70 @@ do
 	function Reader:readvarstr()
 		return self:readstr(self:readvarint())
 	end
+end
+
+--local nextReindex = 0
+local ref2inst = setmetatable({}, { __mode = "v" })
+local inst2ref = setmetatable({}, { __mode = "k" })
+
+local function instbind(ref: number, inst: Instance)
+	assert(type(ref) == "number", "ref must be a number")
+	assert(typeof(inst) == "Instance", "inst must be an Instance")
+
+	local oldInst = ref2inst[ref]
+	if oldInst and oldInst ~= inst then
+		inst2ref[oldInst] = nil
+	end
+	local oldRef = inst2ref[inst]
+	if oldRef and oldRef ~= ref then
+		ref2inst[oldRef] = nil
+	end
+
+	ref2inst[ref] = inst
+	inst2ref[inst] = ref
+end
+
+local function instunbind(ref: number)
+	local inst = ref2inst[ref]
+	ref2inst[ref] = nil
+	if inst then
+		inst2ref[inst] = nil
+	end
+end
+
+local function reindex(): boolean
+	-- local now = os.clock()
+	-- if now < nextReindex then
+	-- 	return false
+	-- end
+
+	local function add(inst: Instance)
+		local id = tonumber(inst:GetDebugId(math.huge))
+		ref2inst[id] = inst
+		inst2ref[inst] = id
+	end
+
+	add(game)
+	for _, v in game:GetDescendants() do add(v) end
+	if getnilinstances then
+		for _, v in getnilinstances() do add(v) end
+	end
+
+	-- kinda expensive to do this i think -- imma take a nap lmk
+	--nextReindex = os.clock() + math.max(0.5, (os.clock() - now) * 10)
+	return true
+end
+
+local function instresolve(ref: number?): Instance?
+	if ref == nil then
+		return nil
+	end
+
+	local inst = ref2inst[ref]
+	if inst == nil and reindex() then
+		inst = ref2inst[ref]
+	end
+	return inst
 end
 
 local typedValue do
@@ -210,7 +289,7 @@ local typedValue do
 		local result = if isMap then {} else table.create(count)
 
 		for i = 1, count do
-			local key = if isMap then p:readstring(p:readvarint()) else i
+			local key = if isMap then p:readstr(p:readvarint()) else i
 			local valueType = p:readu8()
 			local enum
 
@@ -229,7 +308,7 @@ local typedValue do
 		local prefix = contentPrefixes[bit32.rshift(id, 1) + 1]
 
 		if bit32.band(id, 1) == 0 then
-			return prefix .. p:readstring(p:readvarint())
+			return prefix .. p:readstr(p:readvarint())
 		end
 
 		return prefix .. string.format("%.0f", zigzag(p:readvarint()))
@@ -262,11 +341,11 @@ local typedValue do
 				return value
 			end
 
-			local value = p:readstring(p:readu32())
+			local value = p:readstr(p:readu32())
 			stringCache[bit32.band(index, 0x7F)] = value
 			return value
 		end,
-		[0x02] = function(p) return p:readstring(p:readvarint()) end,
+		[0x02] = function(p) return p:readstr(p:readvarint()) end,
 		[0x03] = function(p) return "<Server ProtectedString>" end,
 		[0x04] = function(p) return "<ProtectedString1>" end,
 		[0x05] = function(p) return "<Encrypted ProtectedString>" end,
@@ -277,7 +356,7 @@ local typedValue do
 			return if enum then enum:FromValue(value) or value else value
 		end,
 
-		[0x08] = function(p) return p:readstring(p:readvarint()) end,
+		[0x08] = function(p) return p:readstr(p:readvarint()) end,
 		[0x09] = function(p) return p:readu8() ~= 0 end,
 
 		[0x0A] = function(p) return zigzag(p:readvarint()) end,
@@ -352,7 +431,7 @@ local typedValue do
 		[0x1A] = function(p) return decodeCFrame(p, 0x1A) end,
 		[0x1B] = function(p) return decodeCFrame(p, 0x1B) end,
 
-		[0x1C] = function(p) return p:readref() end,
+		[0x1C] = function(p) return instresolve(p:readref()) end,
 
 		[0x1D] = function(p) return decodeTable(p, false) end,
 		[0x1E] = function(p) return decodeTable(p, false) end,
@@ -440,12 +519,12 @@ local typedValue do
 		end,
 
 		[0x2E] = function(p)
-			return shared(p, p:readstring(16))
+			return shared(p, p:readstr(16))
 		end,
 
 		[0x2F] = function(p)
-			local ref = shared(p, p:readstring(16))
-			return { shared = ref, signature = p:readstring(p:readvarint()) }
+			local ref = shared(p, p:readstr(16))
+			return { shared = ref, signature = p:readstr(p:readvarint()) }
 		end,
 
 		[0x30] = function(p)
@@ -455,7 +534,7 @@ local typedValue do
 		[0x31] = function(p)
 			local header = p:readu8()
 			if header <= 0x7F then
-				return p:readstring(if header == 0x7F then p:readvarint() else header)
+				return p:readstr(if header == 0x7F then p:readvarint() else header)
 			end
 
 			header = bit32.band(header, 0x7F)
@@ -488,21 +567,21 @@ local schema = {
 	classes = classes,
 	properties = properties,
 
-	zstddecompress = getfenv().zstddecompress
+	zstddecompress = e.zstddecompress
 }
 
 local packetDecoder = {
 	[0x0D] = {
 		name = "property",
 		read = function(p, len)
-			local inst = p:readref()
+			local ref = p:readref()
 			local prop = schema.properties[p:readu16() + 1]
 			local versioned = p:readu8() == 1
 			local value
 			if p.offset < len then
 				value = typedValue[prop[2]](p, prop[3])
 			end
-			return table.pack(inst, prop[1], value, versioned)
+			return table.pack(instresolve(ref) or ref, prop[1], value, versioned), ref
 		end,
 	},
 	[0x45] = {
@@ -517,30 +596,35 @@ local packetDecoder = {
 			return fields[2]
 		end,
 		read = function(p)
-			local inst = p:readref()
+			local ref = p:readref()
 			local event = schema.events[p:readu16() + 1]
-			local out = table.pack(inst, event.name)
+			local out = table.pack(instresolve(ref) or ref, event.name)
 			for _, arg in event.arguments do
 				out.n += 1
 				out[out.n] = typedValue[arg[1]](p, arg[2])
 			end
-			return out
+			return out, ref
 		end,
 	},
 	[0xBF] = {
 		name = "instdestroy",
 		read = function(p)
 			p:skip(4)
-			return table.pack(p:readref())
+			local ref = p:readref()
+			local inst = instresolve(ref)
+			if ref then
+				instunbind(ref)
+			end
+			return table.pack(inst or ref), ref
 		end,
 	},
 	[0xC2] = {
 		name = "instcreate",
 		read = function(p, len)
-			local inst = p:readref()
-			local class = typedValue[p:readu16() + 1]
+			local ref = p:readref()
+			local class = schema.classes[p:readu16() + 1]
 			local delete = p:readu8()
-			local props, parent = {}, nil
+			local props, parentRef = {}, nil
 			if p.offset < len then
 				while true do
 					local idx = p:readu8()
@@ -551,10 +635,11 @@ local packetDecoder = {
 					props[prop[1]] = typedValue[prop[2]](p, prop[3])
 				end
 				if p.offset < len then
-					parent = p:readref()
+					parentRef = p:readref()
 				end
 			end
-			return table.pack(inst, class.name, delete, props, parent)
+
+			return table.pack(instresolve(ref) or ref, class.name, delete, props, instresolve(parentRef) or parentRef), ref
 		end,
 	},
 }
@@ -639,11 +724,12 @@ function schema.data(data: buffer)
 			local id = p:readu8()
 			local pd = packetDecoder[id]
 			if pd then
-				local fields = pd.read(p, len)
+				local fields, ref = pd.read(p, len)
 				table.insert(out, {
 					Id = id,
 					Name = pd.name,
 					Key = pd.key and pd.key(fields),
+					Ref = ref,
 					Fields = fields,
 				})
 			elseif id ~= 0x00 then
@@ -654,5 +740,9 @@ function schema.data(data: buffer)
 
 	return out
 end
+
+schema.instbind = instbind
+schema.instunbind = instunbind
+schema.instresolve = instresolve
 
 return schema

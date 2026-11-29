@@ -1,7 +1,26 @@
 --!strict
 --!optimize 2
 
+local e = getfenv()
+local task = assert(e.task)
+local warn = e.warn or print
+local getgenv = e.getgenv or getfenv
+
 local impl = require("./impl")
+--local LogService = game:GetService("LogService") :: LogService
+
+export type Handler = (...any) -> ()
+export type Direction = "send" | "recv"
+type ChannelId = impl.ChannelId
+
+local g = getgenv().netso
+local netso = {
+	ChannelId = impl.ChannelId,
+	channelFilter = {"Data", "DataUnreliable", "DataImmediate"},
+
+	detached = if g and g.detached ~= nil then g.detached else false,
+	verbose = if g and g.verbose ~= nil then g.verbose else true
+}
 
 local function buffer_clone(b: buffer): buffer
 	local c = buffer.create(buffer.len(b))
@@ -9,42 +28,42 @@ local function buffer_clone(b: buffer): buffer
 	return c
 end
 
-local function tohex(buf: buffer): string
-    local result = table.create(buffer.len(buf))
-
-    for i = 0, buffer.len(buf) - 1 do
-        result[i + 1] = string.format("%02X", buffer.readu8(buf, i))
-    end
-
-    return table.concat(result)
+local function log(ty: string, msg: string)
+	if netso.verbose then
+		msg = `[netso] {msg}`
+		-- cant logservice cuz of output redirection shit
+		--LogService:Log((Enum.MessageType :: any)[`Message{ty:sub(1,1):upper()}{ty:sub(2)}`], `[netso] {msg}`)
+		if ty == "output" then print(msg)
+		elseif ty == "warning" then warn(msg)
+		elseif ty == "error" then task.spawn(error, msg)
+		end
+	end
 end
 
---print("waiting on probschema")
+log("output", "Waitng on schema...")
 local probschema
 local sconn; sconn = impl.net_onrecv(function(x: impl.Packet)
 	local b = x:GetData()
-	local packetid = buffer.readu8(b, 0)
-	local small = buffer.create(math.min(buffer.len(b), 32))
-	buffer.copy(small, 0, b, 0, buffer.len(small))
-	print(`recv 0x{string.format("%02X", packetid)} ({buffer.len(b)} bytes): {tohex(small)}`)
-	if buffer.len(b) >= 4096 then
+	local packetId = buffer.readu8(b, 0)
+	if packetId == 0x97 then
 		probschema = buffer_clone(b)
 		sconn:Disconnect()
+	else
+		log("warning", `Received unexpected packet ID ({packetId}) while waiting on schema`)
 	end
 end)
-repeat task.wait() until probschema
-----print("i got it")
+local elapsed = 0
+repeat elapsed += task.wait() until probschema
+if elapsed >= 3 then
+	log("error", "Failed to receive schema. Please rejoin")
+	return
+end
 
 local schema = require("./schema")
 schema.zstddecompress = impl.zstddecompress
 schema.load(probschema)
 
-local warn = getfenv().warn or print -- fu***fucking lsp
-
-export type Handler = (...any) -> ()
-export type Direction = "send" | "recv"
-
-local netso = { ChannelId = impl.ChannelId }
+netso.schema = schema
 
 local conns: {any} = {}
 local listening: number = 0
@@ -74,15 +93,44 @@ function netso:on(name: string | number, handler: Handler)
 	}
 end
 
+local signalThread
+local signalThreadTasks = {}
+local function signalThreadFunc()
+	while task.wait() do
+		if #signalThreadTasks == 0 then
+			continue
+		end
+		local task = assert(table.remove(signalThreadTasks))
+		local list = handlers[task.name]
+
+		for i, h in list do
+			local ok, err = (pcall :: any)(h, table.unpack(task.args :: any, 1, task.args.n))
+			if not ok then
+				log("error", `Error in handler #{i} of "{task.name}": {err}`)
+			end
+		end
+	end
+end
+
 local function signal(name: string | number, ...: any)
+	local va = table.pack(...)
+
 	local list = handlers[name]
 	if not list then
 		return
 	end
-	for _, h in table.clone(list) do
-		local ok, err = (pcall :: any)(h, ...)
-		if not ok then
-			warn(`[netso] {name} handler error: {err}`)
+	if netso.detached then
+		va[1] = va[1]:PhonyClone()
+		if not signalThread then
+			signalThread = task.spawn(signalThreadFunc)
+		end
+		table.insert(signalThreadTasks, {name=name, args=va})
+	else
+		for i, h in list do
+			local ok, err = (pcall :: any)(h, table.unpack(va, 1, va.n))
+			if not ok then
+				log("error", `Error in handler #{i} of "{name}": {err}`)
+			end
 		end
 	end
 end
@@ -97,10 +145,10 @@ end
 function Packet:Block() self.raw:Block() end
 function Packet:GetData(): buffer return self.raw:GetData() end
 function Packet:SetData(data: buffer) self.raw:SetData(data) end
-function Packet:GetChannel(): any return self.raw:GetChannel() end
-function Packet:SetChannel(channel: any) self.raw:SetChannel(channel) end
+function Packet:GetChannel(): impl.ChannelId return self.raw:GetChannel() end
+function Packet:SetChannel(channel: impl.ChannelId) self.raw:SetChannel(channel) end
 
-function Packet:Forward(channel: any)
+function Packet:Forward(channel: impl.ChannelId)
 	local data = buffer_clone(self.raw:GetData())
 	if self.Direction == "send" then
 		impl.net_send(data, channel)
@@ -117,16 +165,46 @@ function Packet:Snapshot()
 	})
 end
 
-local function onPacket(direction: Direction, raw: any)
+-- gulp
+function Packet:PhonyClone()
+	local chan = self.raw:GetChannel()
+	local data = buffer_clone(self.raw:GetData())
+	return {
+		raw = self.raw,
+		Direction = self.Direction,
+
+		Block = function(self) end,
+		GetData = function(self) return data end,
+		SetData = function(self, ndata: buffer) data = ndata end,
+		GetChannel = function(self) return chan end,
+		SetChannel = function(self, channel: impl.ChannelId) chan = channel end,
+		Snapshot = function() return table.freeze({ Data = data, Channel = chan, Direction = self.Direction }) end,
+
+		-- phony:Forward(phony:GetChannel()) to replay
+		Forward = function(channel: impl.ChannelId)
+			if self.Direction == "send" then
+				impl.net_send(data, channel)
+			else
+				impl.net_receive(data, channel)
+			end
+		end
+	}
+end
+
+local function onPacket(direction: Direction, raw: impl.Packet)
 	local packet = newPacket(raw, direction)
 	signal(if direction == "send" then "packetSend" else "packetRecv", packet)
 
 	if listening == 0 then
 		return
 	end
+
 	local data: buffer = raw:GetData()
+	local chan: ChannelId = raw:GetChannel()
 	local length: number = buffer.len(data)
-	if length == 0 then
+
+	local filter = netso.channelFilter
+	if length == 0 or (#filter > 0 and not table.find(filter, chan.Name)) then
 		return
 	end
 
@@ -141,11 +219,14 @@ local function onPacket(direction: Direction, raw: any)
 				signal(`{sub.Name}:{sub.Key}`, packet, table.unpack(args, 1, args.n))
 			end
 		end
-	elseif packetId == 0x97 then -- NEWSCHEMA
+	else
+		log("output", `Received non-DATA packet ID ({packetId})`)
+	end
+
+	if packetId == 0x97 then -- NEWSCHEMA
 		schema.load(data)
 	end
 end
-
 table.insert(conns, impl.net_onsend(function(raw: any) onPacket("send", raw) end))
 table.insert(conns, impl.net_onrecv(function(raw: any) onPacket("recv", raw) end))
 
@@ -153,10 +234,15 @@ function netso:send(data: buffer, channel: any) impl.net_send(data, channel) end
 function netso:recv(data: buffer, channel: any) impl.net_receive(data, channel) end
 
 function netso:quit()
-	for _, v in conns do v:Disconnect() end
-	table.clear(handlers)
+	getgenv().netso = nil
+	log("output", "Quitting")
+
 	listening = 0
+	table.clear(handlers)
+	for _, v in conns do v:Disconnect() end
+	if signalThread then task.cancel(signalThread) end
 end
 
+log("output", "Finished")
 getgenv().netso = netso
 return netso
