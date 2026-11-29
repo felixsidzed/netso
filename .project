@@ -1,0 +1,63 @@
+[package]
+	name = "netso"
+	version = "0.1.0"
+	description = "lets transport BRUH"
+	authors = ["felixsidzed"]
+	license = "MIT"
+	repository = "https://github.com/felixsidzed/netso"
+	lang = "luau"
+	std = ""
+
+[bsquet]
+	jobs = 8
+	executor = "thread"
+	profile = "debug"
+	target = ""
+	depsDir = "deps"
+	outDir = "build/${profile.name}"
+	langs = []
+	plugins = []
+	verbose = false
+	quiet = false
+	default = "build"
+
+[profile.debug]
+	flags = ["-O0", "-g"]
+	defines = ["DEBUG"]
+
+[profile.release]
+	flags = ["-O2"]
+	defines = ["NDEBUG"]
+
+[hooks]
+	prebuild = []
+	prelink = []
+	postbuild = []
+
+[target.netso]
+	type = "script"
+	lang = "luau"
+	src = ["src/**/*.luau"]
+	exclude = []
+	include = []
+	defines = []
+	flags = []
+	libs = []
+	libdirs = []
+	ldflags = []
+	compiler = ""
+	out = ""
+	deps = []
+	needs = []
+	build = ["merry", "bundle", "${main}", "${bsquet.outDir}/bundled.luau"]
+	run = ["sh", "run.sh", "${bsquet.outDir}"]
+	main = "src/main.luau"
+
+[target.netso.hooks]
+	prebuild = []
+	prelink = []
+	postbuild = []
+
+[prebuild]
+
+[deps]
