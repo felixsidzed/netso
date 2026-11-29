@@ -1,6 +1,8 @@
 --!strict
 --!optimize 2
 
+local e = getfenv() -- lowk have to do this cuz of --!strict
+
 -- ??
 export type ChannelId = { Name: string } & any
 
@@ -27,7 +29,6 @@ local getexecutorname = getfenv().getexecutorname
 local ename = getexecutorname and getexecutorname()
 
 if ename == "Volt" then
-	local e = getfenv() -- lowk have to do this cuz of --!strict
 	local net = e.net
 	local zstddecompress = e.zstddecompress
 	assert(net and net.is_available(), "Net Library is missing or unavailable. Update your Volt or enable Net Library in settings.")
@@ -47,7 +48,7 @@ if ename == "Volt" then
 		impl.zstddecompress = zstddecompress
 	end
 
-	impl.ChannelId = e.Channelid
+	impl.ChannelId = e.ChannelId
 
 else
 	error(`Your executor ({ename}) either doesn't have a networking library or it is not supported by netso. If you're a developer and want support for your executor, open an issue or PR at https://github.com/felixsidzed/netso`, 2)
@@ -55,8 +56,8 @@ end
 
 if not impl.zstddecompress then
 	-- ultra detected 😳😳😳
-	function impl.zstddecompress(buf: buffer)
-		return getfenv().game:GetService("EncodingService"):DecompressBuffer(buffer.fromstring(buf))
+	function impl.zstddecompress(str: string)
+		return getfenv().game:GetService("EncodingService"):DecompressBuffer(buffer.fromstring(str))
 	end
 end
 

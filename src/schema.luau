@@ -726,11 +726,11 @@ function schema.data(data: buffer)
 			if pd then
 				local fields, ref = pd.read(p, len)
 				table.insert(out, {
-					Id = id,
-					Name = pd.name,
-					Key = pd.key and pd.key(fields),
-					Ref = ref,
-					Fields = fields,
+					id = id,
+					name = pd.name,
+					key = pd.key and pd.key(fields),
+					ref = ref,
+					fields = fields,
 				})
 			elseif id ~= 0x00 then
 				break
@@ -741,8 +741,73 @@ function schema.data(data: buffer)
 	return out
 end
 
+function schema.isr(data: buffer) -- Instance State Replication
+	if buffer.readu8(data, 0) ~= 0xA1 then
+		return nil
+	end
+
+	local p = Reader.new(data, 1)
+	local out = {
+		tick = p:readu32(),
+		nrecords = p:readu32(),
+		ack = p:readu32(),
+		flags = p:readu32(),
+		records = {},
+	}
+
+	for _ = 1, out.nrecords do
+		if p:readu8() ~= 1 then
+			continue
+		end
+
+		local objectId = p:readu32()
+		local class = classes[p:readu16() + 1]
+		local nmembers = p:readu16()
+		local lmask = p:readu32()
+		local hmask = p:readu32()
+		local nbody = p:readu16()
+		if not class then -- misread? nbody=0
+			continue
+		end
+
+		local body = buffer.create(nbody)
+		buffer.copy(body, 0, data, p.offset, nbody)
+		p:skip(nbody)
+
+		local record = {
+			object = instresolve(objectId) or objectId,
+			class = class,
+			nmembers = nmembers,
+			lmask = lmask,
+			hmask = hmask,
+			body = body,
+			props = {},
+		}
+
+		local r = Reader.new(body)
+		for bit = 0, 63 do
+			local mask = bit < 32 and lmask or hmask
+			local pos = bit % 32
+
+			if bit32.band(mask, bit32.lshift(1, pos)) ~= 0 then
+				local prop = class.properties[bit + 1]
+				local ok, value = pcall(typedValue[prop[2]], r, prop[3])
+				if not ok then
+					break
+				end
+				table.insert(record.props, { name = prop[1], type = prop[2], value = value })
+			end
+		end
+
+		table.insert(out.records, record)
+	end
+
+	return out
+end
+
 schema.instbind = instbind
 schema.instunbind = instunbind
 schema.instresolve = instresolve
+schema.Reader = Reader -- :P
 
 return schema

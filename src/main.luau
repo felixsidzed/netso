@@ -16,7 +16,7 @@ type ChannelId = impl.ChannelId
 local g = getgenv().netso
 local netso = {
 	ChannelId = impl.ChannelId,
-	channelFilter = {"Data", "DataUnreliable", "DataImmediate"},
+	channelFilter = {"Data", "DataUnreliable", "DataImmediate", "Isr"},
 
 	detached = if g and g.detached ~= nil then g.detached else false,
 	verbose = if g and g.verbose ~= nil then g.verbose else true
@@ -53,11 +53,13 @@ local sconn; sconn = impl.net_onrecv(function(x: impl.Packet)
 	end
 end)
 local elapsed = 0
-repeat elapsed += task.wait() until probschema
-if elapsed >= 3 then
-	log("error", "Failed to receive schema. Please rejoin")
-	return
-end
+repeat
+	elapsed += task.wait()
+	if elapsed >= 1.2 then
+		log("error", "Failed to receive schema. Please rejoin")
+		return
+	end
+until probschema
 
 local schema = require("./schema")
 schema.zstddecompress = impl.zstddecompress
@@ -209,22 +211,26 @@ local function onPacket(direction: Direction, raw: impl.Packet)
 	end
 
 	local packetId = buffer.readu8(data, 0)
-	if packetId == 0xC3 then -- DATA
+
+	if table.find(filter, "Isr") and chan == impl.ChannelId.Isr and packetId == 0xA1 then -- ISR?
+		local parsed = schema.isr(data)
+		signal("isr", packet, parsed.tick, bit32.bnot(parsed.ack), parsed.flags, parsed.records)
+
+	elseif packetId == 0xC3 then -- DATA
 		for _, sub in schema.data(data) do
-			local args = sub.Fields
-			-- TODO: ???
-			signal(sub.Id, packet, table.unpack(args, 1, args.n))
-			signal(sub.Name, packet, table.unpack(args, 1, args.n))
-			if sub.Key ~= nil then
-				signal(`{sub.Name}:{sub.Key}`, packet, table.unpack(args, 1, args.n))
+			local args = sub.fields
+			signal(sub.id, packet, table.unpack(args, 1, args.n))
+			signal(sub.name, packet, table.unpack(args, 1, args.n))
+			if sub.key ~= nil then
+				signal(`{sub.name}:{sub.key}`, packet, table.unpack(args, 1, args.n))
 			end
 		end
-	else
-		log("output", `Received non-DATA packet ID ({packetId})`)
-	end
 
-	if packetId == 0x97 then -- NEWSCHEMA
+	elseif packetId == 0x97 then -- NEWSCHEMA
 		schema.load(data)
+
+	else
+		log("output", `Received unhandled packet ID ({packetId})`)
 	end
 end
 table.insert(conns, impl.net_onsend(function(raw: any) onPacket("send", raw) end))
@@ -241,6 +247,14 @@ function netso:quit()
 	table.clear(handlers)
 	for _, v in conns do v:Disconnect() end
 	if signalThread then task.cancel(signalThread) end
+end
+
+function netso:clear()
+	log("output", "Clearing")
+
+	listening = 0
+	table.clear(handlers)
+	if signalThread then task.cancel(signalThread); signalThread = nil end
 end
 
 log("output", "Finished")
