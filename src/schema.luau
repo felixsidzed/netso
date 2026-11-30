@@ -809,5 +809,6 @@ schema.instbind = instbind
 schema.instunbind = instunbind
 schema.instresolve = instresolve
 schema.Reader = Reader -- :P
+schema.typedValue = typedValue -- :P
 
 return schema

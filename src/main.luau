@@ -7,19 +7,19 @@ local warn = e.warn or print
 local getgenv = e.getgenv or getfenv
 
 local impl = require("./impl")
---local LogService = game:GetService("LogService") :: LogService
 
+type ChannelId = impl.ChannelId
 export type Handler = (...any) -> ()
 export type Direction = "send" | "recv"
-type ChannelId = impl.ChannelId
 
 local g = getgenv().netso
 local netso = {
 	ChannelId = impl.ChannelId,
-	channelFilter = {"Data", "DataUnreliable", "DataImmediate", "Isr"},
+	channelFilter = {},--{"Data", "DataUnreliable", "DataImmediate", "Isr"},
 
 	detached = if g and g.detached ~= nil then g.detached else false,
-	verbose = if g and g.verbose ~= nil then g.verbose else true
+	verbose = if g and g.verbose ~= nil then g.verbose else true,
+	capture = if g and g.capture ~= nil then g.capture else false
 }
 
 local function buffer_clone(b: buffer): buffer
@@ -32,7 +32,6 @@ local function log(ty: string, msg: string)
 	if netso.verbose then
 		msg = `[netso] {msg}`
 		-- cant logservice cuz of output redirection shit
-		--LogService:Log((Enum.MessageType :: any)[`Message{ty:sub(1,1):upper()}{ty:sub(2)}`], `[netso] {msg}`)
 		if ty == "output" then print(msg)
 		elseif ty == "warning" then warn(msg)
 		elseif ty == "error" then task.spawn(error, msg)
@@ -40,22 +39,80 @@ local function log(ty: string, msg: string)
 	end
 end
 
+local function tohex(buf: buffer)
+	local n = buffer.len(buf)
+	local s = table.create(n)
+	for i=1,n do
+		s[i] = string.format("%02x", buffer.readu8(buf, i-1))
+	end
+	return table.concat(s)
+end
+
+local captureSeq = 0
+local captureStart = os.clock()
+local captureLines: {string} = table.create(1024)
+local captureHash = e.crypt.hash(tostring(tick()), "blake2b"):sub(1, 8)
+
+local captureFile = `capture_{captureHash}`
+--e.writefile(captureFile, "")
+
+local function flushCapture()
+	if #captureLines == 0 then
+		return
+	end
+	local s = table.concat(captureLines)
+	table.clear(captureLines)
+	e.appendfile(captureFile, s)
+end
+
+local thFlushCaptures = task.spawn(function()
+	while task.wait() do
+		flushCapture()
+	end
+end)
+
+-- TODO: support capturing processed packets
+local function capture(direction: Direction, raw: impl.Packet)
+	if not netso.capture then
+		return
+	end
+	captureLines[#captureLines + 1] = `#{captureSeq} @ {os.clock() - captureStart}s ({direction}) on {raw:GetChannel().Name}: {tohex(raw:GetData())}\n`
+	captureSeq += 1
+end
+local capturePacketSendConn
+local capturePacketRecvConn
+local function connectCapturing()
+	capturePacketSendConn = impl.net_onsend(function(raw: impl.Packet) capture("send", raw) end)
+	capturePacketRecvConn = impl.net_onrecv(function(raw: impl.Packet) capture("recv", raw) end)
+end
+connectCapturing()
+
+local function disconnectCapturing()
+	if capturePacketSendConn then capturePacketSendConn:Disconnect() end
+	if capturePacketRecvConn then capturePacketRecvConn:Disconnect() end
+end
+
 log("output", "Waitng on schema...")
 local probschema
-local sconn; sconn = impl.net_onrecv(function(x: impl.Packet)
+local schemaConn; schemaConn = impl.net_onrecv(function(x: impl.Packet)
 	local b = x:GetData()
 	local packetId = buffer.readu8(b, 0)
 	if packetId == 0x97 then
 		probschema = buffer_clone(b)
-		sconn:Disconnect()
+		schemaConn:Disconnect()
 	else
 		log("warning", `Received unexpected packet ID ({packetId}) while waiting on schema`)
 	end
 end)
+
 local elapsed = 0
 repeat
 	elapsed += task.wait()
-	if elapsed >= 1.2 then
+	if elapsed >= 3 then
+		schemaConn:Disconnect()
+		disconnectCapturing()
+		task.cancel(thFlushCaptures)
+		flushCapture()
 		log("error", "Failed to receive schema. Please rejoin")
 		return
 	end
@@ -66,6 +123,14 @@ schema.zstddecompress = impl.zstddecompress
 schema.load(probschema)
 
 netso.schema = schema
+if netso.capture then
+	task.spawn(e.writefile, `schema_{captureHash}.json`, (game:GetService("HttpService") :: HttpService):JSONEncodeAsync({
+		enums = schema.enums,
+		events = schema.events,
+		classes = schema.classes,
+		properties = schema.properties,
+	}))
+end
 
 local conns: {any} = {}
 local listening: number = 0
@@ -143,54 +208,55 @@ Packet.__index = Packet
 local function newPacket(raw: any, direction: Direction): any
 	return setmetatable({ raw = raw, Direction = direction }, Packet)
 end
+do
+	function Packet:Block() self.raw:Block() end
+	function Packet:GetData(): buffer return self.raw:GetData() end
+	function Packet:SetData(data: buffer) self.raw:SetData(data) end
+	function Packet:GetChannel(): impl.ChannelId return self.raw:GetChannel() end
+	function Packet:SetChannel(channel: impl.ChannelId) self.raw:SetChannel(channel) end
 
-function Packet:Block() self.raw:Block() end
-function Packet:GetData(): buffer return self.raw:GetData() end
-function Packet:SetData(data: buffer) self.raw:SetData(data) end
-function Packet:GetChannel(): impl.ChannelId return self.raw:GetChannel() end
-function Packet:SetChannel(channel: impl.ChannelId) self.raw:SetChannel(channel) end
-
-function Packet:Forward(channel: impl.ChannelId)
-	local data = buffer_clone(self.raw:GetData())
-	if self.Direction == "send" then
-		impl.net_send(data, channel)
-	else
-		impl.net_receive(data, channel)
-	end
-end
-
-function Packet:Snapshot()
-	return table.freeze({
-		Data = buffer_clone(self.raw:GetData()),
-		Channel = self.raw:GetChannel(),
-		Direction = self.Direction,
-	})
-end
-
--- gulp
-function Packet:PhonyClone()
-	local chan = self.raw:GetChannel()
-	local data = buffer_clone(self.raw:GetData())
-	return {
-		raw = self.raw,
-		Direction = self.Direction,
-
-		Block = function(self) end,
-		GetData = function(self) return data end,
-		SetData = function(self, ndata: buffer) data = ndata end,
-		GetChannel = function(self) return chan end,
-		SetChannel = function(self, channel: impl.ChannelId) chan = channel end,
-		Snapshot = function() return table.freeze({ Data = data, Channel = chan, Direction = self.Direction }) end,
-
-		-- phony:Forward(phony:GetChannel()) to replay
-		Forward = function(channel: impl.ChannelId)
-			if self.Direction == "send" then
-				impl.net_send(data, channel)
-			else
-				impl.net_receive(data, channel)
-			end
+	function Packet:Forward(channel: impl.ChannelId)
+		local data = buffer_clone(self.raw:GetData())
+		if self.Direction == "send" then
+			impl.net_send(data, channel)
+		else
+			impl.net_receive(data, channel)
 		end
-	}
+	end
+
+	function Packet:Snapshot()
+		return table.freeze({
+			Data = buffer_clone(self.raw:GetData()),
+			Channel = self.raw:GetChannel(),
+			Direction = self.Direction,
+		})
+	end
+
+	-- gulp
+	function Packet:PhonyClone()
+		local chan = self.raw:GetChannel()
+		local data = buffer_clone(self.raw:GetData())
+		return {
+			raw = self.raw,
+			Direction = self.Direction,
+
+			Block = function(self) end,
+			GetData = function(self) return data end,
+			SetData = function(self, ndata: buffer) data = ndata end,
+			GetChannel = function(self) return chan end,
+			SetChannel = function(self, channel: impl.ChannelId) chan = channel end,
+			Snapshot = function() return table.freeze({ Data = data, Channel = chan, Direction = self.Direction }) end,
+
+			-- phony:Forward(phony:GetChannel()) to replay
+			Forward = function(channel: impl.ChannelId)
+				if self.Direction == "send" then
+					impl.net_send(data, channel)
+				else
+					impl.net_receive(data, channel)
+				end
+			end
+		}
+	end
 end
 
 local function onPacket(direction: Direction, raw: impl.Packet)
@@ -212,7 +278,7 @@ local function onPacket(direction: Direction, raw: impl.Packet)
 
 	local packetId = buffer.readu8(data, 0)
 
-	if table.find(filter, "Isr") and chan == impl.ChannelId.Isr and packetId == 0xA1 then -- ISR?
+	if chan == impl.ChannelId.Isr and packetId == 0xA1 then -- ISR
 		local parsed = schema.isr(data)
 		signal("isr", packet, parsed.tick, bit32.bnot(parsed.ack), parsed.flags, parsed.records)
 
@@ -247,6 +313,9 @@ function netso:quit()
 	table.clear(handlers)
 	for _, v in conns do v:Disconnect() end
 	if signalThread then task.cancel(signalThread) end
+
+	flushCapture()
+	task.cancel(thFlushCaptures)
 end
 
 function netso:clear()
@@ -255,6 +324,16 @@ function netso:clear()
 	listening = 0
 	table.clear(handlers)
 	if signalThread then task.cancel(signalThread); signalThread = nil end
+end
+
+function netso:setCapture(v: boolean)
+	local old = netso.capture
+	if v and not old then
+		connectCapturing()
+	elseif not v and old then
+		disconnectCapturing()
+	end
+	netso.capture = v
 end
 
 log("output", "Finished")
