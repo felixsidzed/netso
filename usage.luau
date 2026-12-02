@@ -8,7 +8,7 @@ netso.channelFilter = {"Data", "DataUnreliable", "DataImmediate"} -- only call h
 print(netso.ChannelId.DataUnreliable)
 
 -- TODO: document all avail handlers
-netso:on("packetRecv", function(packet) -- "packetSend"
+netso.on("packetRecv", function(packet) -- "packetSend"
 	packet:Forward(netso.Channels[1])
 	packet:Snapshot()
 	packet:GetData()
@@ -18,6 +18,6 @@ netso:on("packetRecv", function(packet) -- "packetSend"
 	packet:PhonyClone() -- returns a read only copy with all the methods and shit -- alternative to packet:Snapshot
 end)
 
-netso:on("event", function(...)
+netso.on("event", function(...)
 	print(...)
 end)

@@ -1,6 +1,8 @@
 --!strict
 --!optimize 2
 
+local start = os.clock()
+
 local e = getfenv()
 local task = assert(e.task)
 local warn = e.warn or print
@@ -8,18 +10,19 @@ local getgenv = e.getgenv or getfenv
 
 local impl = require("./impl")
 
-type ChannelId = impl.ChannelId
+export type ChannelId = EnumItem
 export type Handler = (...any) -> ()
 export type Direction = "send" | "recv"
 
-local g = getgenv().netso
+local g = getgenv().netso or {}
 local netso = {
 	ChannelId = impl.ChannelId,
-	channelFilter = {},--{"Data", "DataUnreliable", "DataImmediate", "Isr"},
 
-	detached = if g and g.detached ~= nil then g.detached else false,
-	verbose = if g and g.verbose ~= nil then g.verbose else true,
-	capture = if g and g.capture ~= nil then g.capture else false
+	verbose = if g.verbose ~= nil then g.verbose else false,
+	capture = if g.capture ~= nil then g.capture else false,
+	detached = if g.detached ~= nil then g.detached else false,
+	channelFilter = if g.channelFilter then g.channelFilter else {},					--{"Data", "DataUnreliable", "DataImmediate", "Isr"},
+	schemaFallback = if g.schemaFallback ~= nil then g.schemaFallback else false,
 }
 
 local function buffer_clone(b: buffer): buffer
@@ -28,13 +31,16 @@ local function buffer_clone(b: buffer): buffer
 	return c
 end
 
-local function log(ty: string, msg: string)
-	if netso.verbose then
-		msg = `[netso] {msg}`
-		-- cant logservice cuz of output redirection shit
-		if ty == "output" then print(msg)
-		elseif ty == "warning" then warn(msg)
-		elseif ty == "error" then task.spawn(error, msg)
+local log = g.log
+if not log then
+	log = function(ty: string, msg: string)
+		if netso.verbose then
+			msg = `[netso @ {os.clock() - start}s] {msg}`
+			-- cant logservice cuz of output redirection shit
+			if ty == "output" then print(msg)
+			elseif ty == "warning" then warn(msg)
+			elseif ty == "error" then task.spawn(error, msg)
+			end
 		end
 	end
 end
@@ -48,95 +54,123 @@ local function tohex(buf: buffer)
 	return table.concat(s)
 end
 
-local captureSeq = 0
-local captureStart = os.clock()
-local captureLines: {string} = table.create(1024)
-local captureHash = e.crypt.hash(tostring(tick()), "blake2b"):sub(1, 8)
+-- TODO: this sucks! we should reuse the on_recv conn we use for probschema
+-- ideally, use 2 threads
+local flushCapture, thFlushCaptures, connectCapturing, disconnectCapturing
+if netso.capture then -- this takes EVEN LONGER! fUCK YOU
+	local captureSeq = 0
+	local captureStart = os.clock()
+	local captureLines: {string} = table.create(1024)
+	local captureHash = e.crypt.hash(tostring(tick()), "blake2b"):sub(1, 8)
 
-local captureFile = `capture_{captureHash}`
---e.writefile(captureFile, "")
+	local captureFile = `netso/capture_{captureHash}.txt`
+	--e.writefile(captureFile, "")
 
-local function flushCapture()
-	if #captureLines == 0 then
-		return
+	flushCapture = function()
+		if #captureLines == 0 then
+			return
+		end
+		local s = table.concat(captureLines)
+		table.clear(captureLines)
+		e.appendfile(captureFile, s)
 	end
-	local s = table.concat(captureLines)
-	table.clear(captureLines)
-	e.appendfile(captureFile, s)
-end
 
-local thFlushCaptures = task.spawn(function()
-	while task.wait() do
-		flushCapture()
+	thFlushCaptures = task.spawn(function()
+		while task.wait() do
+			flushCapture()
+		end
+	end)
+
+	-- TODO: support capturing processed packets
+	local function capture(direction: Direction, raw: impl.Packet)
+		if not netso.capture then
+			return
+		end
+		captureLines[#captureLines + 1] = `#{captureSeq} @ {os.clock() - captureStart}s ({direction}) on {raw:GetChannel().Name}: {tohex(raw:GetData())}\n`
+		captureSeq += 1
 	end
-end)
-
--- TODO: support capturing processed packets
-local function capture(direction: Direction, raw: impl.Packet)
-	if not netso.capture then
-		return
+	local capturePacketSendConn
+	connectCapturing = function()
+		capturePacketSendConn = impl.net_onsend(function(raw: impl.Packet) capture("send", raw) end)
 	end
-	captureLines[#captureLines + 1] = `#{captureSeq} @ {os.clock() - captureStart}s ({direction}) on {raw:GetChannel().Name}: {tohex(raw:GetData())}\n`
-	captureSeq += 1
-end
-local capturePacketSendConn
-local capturePacketRecvConn
-local function connectCapturing()
-	capturePacketSendConn = impl.net_onsend(function(raw: impl.Packet) capture("send", raw) end)
-	capturePacketRecvConn = impl.net_onrecv(function(raw: impl.Packet) capture("recv", raw) end)
-end
-connectCapturing()
+	connectCapturing()
 
-local function disconnectCapturing()
-	if capturePacketSendConn then capturePacketSendConn:Disconnect() end
-	if capturePacketRecvConn then capturePacketRecvConn:Disconnect() end
+	disconnectCapturing = function()
+		if capturePacketSendConn then capturePacketSendConn:Disconnect() end
+	end
 end
 
-log("output", "Waitng on schema...")
+local schema
 local probschema
-local schemaConn; schemaConn = impl.net_onrecv(function(x: impl.Packet)
-	local b = x:GetData()
-	local packetId = buffer.readu8(b, 0)
-	if packetId == 0x97 then
-		probschema = buffer_clone(b)
-		schemaConn:Disconnect()
-	else
-		log("warning", `Received unexpected packet ID ({packetId}) while waiting on schema`)
+local instanceMap = {} -- main has to own this instead of schema -- bp hyper gummies -- sens is a manlet
+local schemaMisses = 0
+local receiverState = 0
+log("output", "Waitng on schema...")
+impl.net_onrecv(function(x: impl.Packet)
+	if receiverState == 0 then -- wait schema
+		local b = x:GetData()
+		local packetId = buffer.readu8(b, 0)
+		if packetId == 0x97 then
+			probschema = buffer_clone(b)
+		else
+			log("warning", `Received unexpected packet ID ({packetId}) while waiting on schema`)
+			schemaMisses += 1
+			if schemaMisses >= 3 then
+				receiverState = 1
+			end
+		end
+	elseif receiverState == 1 then -- idle -- TODO: 0xC3 0x16 schema data
+		local p = schema.Reader.new(x:GetData())
+		local packetId = p:readu8()
+		if packetId == 0xC2 then
+			local ref = p:readref()
+			task.delay(0, function()
+				schema.instresolve(ref)
+			end)
+		end
 	end
 end)
 
-local elapsed = 0
 repeat
-	elapsed += task.wait()
-	if elapsed >= 3 then
-		schemaConn:Disconnect()
-		disconnectCapturing()
-		task.cancel(thFlushCaptures)
-		flushCapture()
-		log("error", "Failed to receive schema. Please rejoin")
-		return
+	task.wait() -- this takes TOO too LONG !! :bangbang: :sunc_didicamel:
+	if schemaMisses >= 3 then -- only 3 cuz we dont wanna m1ss packets
+		if netso.schemaFallback and e.isfile("netso/probschema.bin") then
+			log("warning", "Failed to receive schema. Using cached data.")
+			probschema = buffer.fromstring(e.readfile("netso/probschema.bin"))
+		else
+			disconnectCapturing()
+			task.cancel(thFlushCaptures)
+			flushCapture()
+			log("error", "Failed to receive schema. Please rejoin")
+			return
+		end
 	end
 until probschema
 
-local schema = require("./schema")
+schema = require("./schema")
+schema.instanceMap = instanceMap
 schema.zstddecompress = impl.zstddecompress
 schema.load(probschema)
-
-netso.schema = schema
+if netso.schemaFallback then
+	task.spawn(function(f)
+		f(`netso/probschema.bin`, buffer.tostring(probschema))
+	end, e.writefile)
+end
 if netso.capture then
-	task.spawn(e.writefile, `schema_{captureHash}.json`, (game:GetService("HttpService") :: HttpService):JSONEncodeAsync({
+	task.spawn(e.writefile, `netso/schema.json`, (game:GetService("HttpService") :: HttpService):JSONEncodeAsync({
 		enums = schema.enums,
 		events = schema.events,
 		classes = schema.classes,
 		properties = schema.properties,
 	}))
 end
+netso.schema = schema
 
 local conns: {any} = {}
 local listening: number = 0
 local handlers: {[string | number]: {Handler}} = {}
 
-function netso:on(name: string | number, handler: Handler)
+function netso.on(name: string | number, handler: Handler)
 	local list = handlers[name]
 	if not list then
 		list = {}
@@ -302,10 +336,10 @@ end
 table.insert(conns, impl.net_onsend(function(raw: any) onPacket("send", raw) end))
 table.insert(conns, impl.net_onrecv(function(raw: any) onPacket("recv", raw) end))
 
-function netso:send(data: buffer, channel: any) impl.net_send(data, channel) end
-function netso:recv(data: buffer, channel: any) impl.net_receive(data, channel) end
+function netso.send(data: buffer, channel: any) impl.net_send(data, channel) end
+function netso.recv(data: buffer, channel: any) impl.net_receive(data, channel) end
 
-function netso:quit()
+function netso.quit()
 	getgenv().netso = nil
 	log("output", "Quitting")
 
@@ -318,7 +352,7 @@ function netso:quit()
 	task.cancel(thFlushCaptures)
 end
 
-function netso:clear()
+function netso.clear()
 	log("output", "Clearing")
 
 	listening = 0
@@ -326,7 +360,7 @@ function netso:clear()
 	if signalThread then task.cancel(signalThread); signalThread = nil end
 end
 
-function netso:setCapture(v: boolean)
+function netso.setCapture(v: boolean)
 	local old = netso.capture
 	if v and not old then
 		connectCapturing()
@@ -334,6 +368,14 @@ function netso:setCapture(v: boolean)
 		disconnectCapturing()
 	end
 	netso.capture = v
+end
+
+if g.preload then
+	for _, fsrc in g.preload do
+		task.spawn(function()
+			assert(loadstring(fsrc))()
+		end)
+	end
 end
 
 log("output", "Finished")

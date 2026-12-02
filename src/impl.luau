@@ -3,8 +3,7 @@
 
 local e = getfenv() -- lowk have to do this cuz of --!strict
 
--- ??
-export type ChannelId = { Name: string } & any
+export type ChannelId = EnumItem
 
 export type Packet = {
 	raw: any,

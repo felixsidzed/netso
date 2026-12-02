@@ -49,7 +49,7 @@
 	out = ""
 	deps = []
 	needs = []
-	build = ["merry", "bundle", "${main}", "${bsquet.outDir}/bundled.luau"]
+	build = { luau = "merry check ${src}" }
 	run = ["sh", "run.sh", "${bsquet.outDir}"]
 	main = "src/main.luau"
 
