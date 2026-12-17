@@ -102,7 +102,7 @@ end
 
 local schema
 local probschema
-local instanceMap = {} -- main has to own this instead of schema -- bp hyper gummies -- sens is a manlet
+--local instanceMap = {} -- main has to own this instead of schema -- bp hyper gummies -- sens is a manlet -- no it doesnt
 local schemaMisses = 0
 local receiverState = 0
 log("output", "Waitng on schema...")
@@ -122,11 +122,14 @@ impl.net_onrecv(function(x: impl.Packet)
 	elseif receiverState == 1 then -- idle -- TODO: 0xC3 0x16 schema data
 		local p = schema.Reader.new(x:GetData())
 		local packetId = p:readu8()
-		if packetId == 0xC2 then
-			local ref = p:readref()
-			task.delay(0, function()
-				schema.instresolve(ref)
-			end)
+		if packetId == 0xC3 then
+			local subId = p:readu8()
+			if subId == 0xC2 then
+				local ref = p:readref()
+				task.delay(0, function()
+					schema.instresolve(ref)
+				end)
+			end
 		end
 	end
 end)
@@ -148,7 +151,6 @@ repeat
 until probschema
 
 schema = require("./schema")
-schema.instanceMap = instanceMap
 schema.zstddecompress = impl.zstddecompress
 schema.load(probschema)
 if netso.schemaFallback then

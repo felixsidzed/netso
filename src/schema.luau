@@ -808,8 +808,8 @@ end
 schema.instbind = instbind
 schema.instunbind = instunbind
 schema.instresolve = instresolve
+
 schema.Reader = Reader -- :P
 schema.typedValue = typedValue -- :P
-schema.instanceMap = (nil :: any) :: {[number]: Instance}
 
 return schema
